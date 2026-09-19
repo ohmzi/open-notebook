@@ -5,7 +5,7 @@ Extracted from main utils to avoid circular imports.
 
 import re
 import unicodedata
-from typing import Tuple
+from typing import List, Tuple
 
 # Patterns for matching thinking content in AI responses
 # Standard pattern: <think>...</think>
@@ -149,3 +149,86 @@ def extract_text_content(content) -> str:
                 text_parts.append(part)
         return "".join(text_parts)
     return str(content)
+
+
+class ThinkingStreamFilter:
+    """Incremental companion to ``clean_thinking_content`` for streamed output.
+
+    ``clean_thinking_content`` is only correct on a *complete* string. Applied
+    to a prefix mid-stream it is actively wrong: for a model that emits
+    reasoning without the opening ``<think>`` tag, the regexes match nothing
+    yet, so it returns the raw reasoning as though it were the answer. That
+    text would be shipped to the user and then retroactively invalidated when
+    ``</think>`` finally arrived.
+
+    This tracks tag state across deltas instead, so text inside a well-formed
+    ``<think>...</think>`` block is withheld and only answer text is released.
+    Partial tags at a chunk boundary are held back rather than guessed at.
+
+    LIMITATION: reasoning emitted with no opening tag at all (some Nemotron
+    builds) cannot be detected incrementally — the tag that would reveal it
+    only appears at the end of the block. Such reasoning streams through as
+    answer text. The terminal ``final_answer`` still carries the fully cleaned
+    string, so a client that replaces provisional output with the final answer
+    self-corrects; one that only appends will show the reasoning.
+    """
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._pending = ""  # received but not yet released or classified
+        self._in_think = False
+        self._at_start = True
+
+    def feed(self, delta: str, final: bool = False) -> str:
+        """Consume a raw delta; return the clean text now safe to release.
+
+        Pass ``final=True`` on the last delta so that a held-back partial tag
+        is released rather than swallowed.
+        """
+        self._pending += delta
+        out: List[str] = []
+
+        while self._pending:
+            if self._in_think:
+                idx = self._pending.find(self._CLOSE)
+                if idx == -1:
+                    # Retain only enough tail to recognise a split closing tag.
+                    self._pending = self._pending[-(len(self._CLOSE) - 1) :]
+                    break
+                self._pending = self._pending[idx + len(self._CLOSE) :]
+                self._in_think = False
+                self._at_start = True
+                continue
+
+            idx = self._pending.find(self._OPEN)
+            if idx == -1:
+                if final:
+                    out.append(self._pending)
+                    self._pending = ""
+                    break
+                # Release everything except a tail that could be a partial tag.
+                keep = 0
+                for k in range(1, min(len(self._OPEN), len(self._pending)) + 1):
+                    if self._pending.endswith(self._OPEN[:k]):
+                        keep = k
+                release = self._pending[: len(self._pending) - keep] if keep else self._pending
+                self._pending = self._pending[len(self._pending) - keep :] if keep else ""
+                if release:
+                    out.append(self._strip_leading(release))
+                break
+
+            if idx > 0:
+                out.append(self._strip_leading(self._pending[:idx]))
+            self._pending = self._pending[idx + len(self._OPEN) :]
+            self._in_think = True
+
+        return "".join(out)
+
+    def _strip_leading(self, text: str) -> str:
+        """Drop the newline models typically emit right after a tag."""
+        if self._at_start and text:
+            self._at_start = False
+            return text.lstrip("\n")
+        return text

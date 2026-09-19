@@ -87,7 +87,12 @@ async def stream_ask_response(
 
         # LangGraph accepts a partial state dict at runtime, but its typed
         # overloads require the full state type (langgraph typing limitation).
-        async for chunk in ask_graph.astream(  # type: ignore[call-overload]
+        #
+        # Two stream modes: "updates" (node results, as before) and "custom"
+        # (token deltas emitted by write_final_answer). With more than one mode
+        # astream yields (mode, chunk) pairs, so the frame handlers below are
+        # unchanged for "updates".
+        async for mode, chunk in ask_graph.astream(  # type: ignore[call-overload]
             input=dict(question=question, notebook_ids=notebook_ids),
             config=dict(
                 configurable=dict(
@@ -96,8 +101,15 @@ async def stream_ask_response(
                     final_answer_model=final_answer_model.id,
                 )
             ),
-            stream_mode="updates",
+            stream_mode=["updates", "custom"],
         ):
+            if mode == "custom":
+                # Token deltas for the final answer. Forwarded verbatim; older
+                # clients ignore unknown "type" values and still get the
+                # terminal final_answer frame below.
+                yield f"data: {json.dumps(chunk)}\n\n"
+                continue
+
             if "agent" in chunk:
                 strategy_data = {
                     "type": "strategy",

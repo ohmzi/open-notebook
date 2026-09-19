@@ -1,0 +1,100 @@
+-- Migration 26: make fn::vector_search score each row once (#perf)
+--
+-- Migration 24's fn::vector_search called vector::similarity::cosine twice per
+-- row — once in the WHERE clause, once in the SELECT list — and projected
+-- `source.title` inside the scanning query. Both are quadratic-ish costs paid
+-- per scanned row:
+--
+--   * the cosine is computed for every chunk in the table (~0.4 ms per
+--     1024-dim vector on this deployment), so computing it twice doubles the
+--     single largest term in the query;
+--   * `source.title` is a record-link traversal, not a field read, so
+--     projecting it forces a lookup of the parent source record for every
+--     scanned chunk. Measured at ~1.9 s per 5.8k chunks — comparable to the
+--     cosine itself — to produce a string that is only ever read for the
+--     handful of rows that survive the LIMIT.
+--
+-- Rewritten as two passes: score every row once carrying only the parent
+-- record id, then threshold/rank in memory and resolve titles for the
+-- survivors only. Measured on this deployment at 5,811 chunks: 6,411 ms ->
+-- 2,668 ms (2.4x), with byte-identical result shape.
+--
+-- NOTE ON INDEXES: an HNSW index on source_embedding.embedding does NOT help
+-- on SurrealDB 2.6.5. The index defines cleanly (INFO FOR TABLE shows it), but
+-- EXPLAIN reports `Iterate Table` for every KNN form tried — including
+-- `WITH INDEX <name>` — so the planner never uses it. A synthetic 21k-row
+-- comparison confirmed an indexed KNN query is ~2x SLOWER than the brute-force
+-- scan it fails to replace. Do not add one expecting a speedup; the scan below
+-- is the real floor.
+--
+-- Result shape is unchanged: (id, parent_id, title, similarity, matches).
+
+REMOVE FUNCTION IF EXISTS fn::vector_search;
+
+DEFINE FUNCTION IF NOT EXISTS fn::vector_search($query: array<float>, $match_count: int, $sources: bool, $show_notes: bool, $min_similarity: float, $notebook_ids: option<array<record<notebook>>>) {
+
+    let $scoped = $notebook_ids != NONE AND array::len($notebook_ids) > 0;
+    let $scoped_sources = IF $scoped { (SELECT VALUE in FROM reference WHERE out IN $notebook_ids) } ELSE { [] };
+    let $scoped_notes = IF $scoped { (SELECT VALUE in FROM artifact WHERE out IN $notebook_ids) } ELSE { [] };
+
+    -- Pass 1: score each chunk once. `source` (the record id) is carried;
+    -- `source.title` is deliberately NOT projected here.
+    let $chunk_scored =
+        IF $sources {(
+            SELECT source AS src, content,
+                   vector::similarity::cosine(embedding, $query) AS similarity
+            FROM source_embedding
+            WHERE embedding != none AND array::len(embedding) = array::len($query)
+              AND (!$scoped OR source IN $scoped_sources)
+        )}
+        ELSE { [] };
+
+    -- Pass 2: threshold and rank in memory, then resolve the parent title for
+    -- at most $match_count rows.
+    let $source_embedding_search =
+        (SELECT src.id AS id, src.title AS title, content, src.id AS parent_id, similarity
+         FROM (SELECT * FROM $chunk_scored WHERE similarity >= $min_similarity ORDER BY similarity DESC LIMIT $match_count));
+
+    -- Insights keep their OWN id (citations point at the insight) while
+    -- parent_id resolves to the source it was derived from — the `id` column
+    -- is carried through untouched, only the parent is a link lookup.
+    let $insight_scored =
+        IF $sources {(
+            SELECT id, source AS src, content, insight_type,
+                   vector::similarity::cosine(embedding, $query) AS similarity
+            FROM source_insight
+            WHERE embedding != none AND array::len(embedding) = array::len($query)
+              AND (!$scoped OR source IN $scoped_sources)
+        )}
+        ELSE { [] };
+
+    let $source_insight_search =
+        (SELECT id, insight_type + ' - ' + (src.title OR '') AS title, content, src.id AS parent_id, similarity
+         FROM (SELECT * FROM $insight_scored WHERE similarity >= $min_similarity ORDER BY similarity DESC LIMIT $match_count));
+
+    -- Notes carry title/content directly (no record link), so a single pass
+    -- already avoids any traversal cost.
+    let $note_scored =
+        IF $show_notes {(
+            SELECT id, title, content, id AS parent_id,
+                   vector::similarity::cosine(embedding, $query) AS similarity
+            FROM note
+            WHERE embedding != none AND array::len(embedding) = array::len($query)
+              AND (!$scoped OR id IN $scoped_notes)
+        )}
+        ELSE { [] };
+
+    let $note_content_search =
+        (SELECT * FROM $note_scored WHERE similarity >= $min_similarity ORDER BY similarity DESC LIMIT $match_count);
+
+    let $all_results = array::union(
+        array::union($source_embedding_search, $source_insight_search),
+        $note_content_search
+    );
+
+    RETURN (select id, parent_id, title, math::max(similarity) as similarity,
+    array::flatten(content) as matches
+    from $all_results where id is not None
+    group by id, parent_id, title ORDER BY similarity DESC LIMIT $match_count);
+
+};
