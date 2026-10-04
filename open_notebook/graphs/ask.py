@@ -13,7 +13,11 @@ from typing_extensions import TypedDict
 
 from open_notebook.ai.provision import provision_langchain_model
 from open_notebook.domain.notebook import text_search, vector_search
-from open_notebook.exceptions import ExternalServiceError, OpenNotebookError
+from open_notebook.exceptions import (
+    ExternalServiceError,
+    IncompleteGenerationError,
+    OpenNotebookError,
+)
 from open_notebook.utils import clean_thinking_content
 from open_notebook.utils.error_classifier import classify_error
 from open_notebook.utils.text_utils import ThinkingStreamFilter, extract_text_content
@@ -232,15 +236,15 @@ async def provide_answer(state: SubGraphState, config: RunnableConfig) -> dict:
         # search matches exact terms vector search misses — book titles,
         # identifiers, proper nouns — and needs no embeddings, so it also
         # carries notebooks that have not finished vectorising yet.
-        results = await _hybrid_search(
-            state["term"], state.get("notebook_ids") or None
-        )
+        results = await _hybrid_search(state["term"], state.get("notebook_ids") or None)
         if len(results) == 0:
             return {"answers": []}
         payload["results"] = results
         ids = [r["id"] for r in results]
         payload["ids"] = ids
-        system_prompt = Prompter(prompt_template="ask/query_process").render(data=payload)  # type: ignore[arg-type]
+        system_prompt = Prompter(prompt_template="ask/query_process").render(
+            data=payload  # type: ignore[arg-type]
+        )
         model = await provision_langchain_model(
             system_prompt,
             config.get("configurable", {}).get("answer_model"),
@@ -328,8 +332,17 @@ async def write_final_answer(state: ThreadState, config: RunnableConfig) -> dict
         if streamed:
             writer({"type": "final_answer_delta_end"})
 
-        final_content = "".join(raw_parts)
-        return {"final_answer": clean_thinking_content(final_content)}
+        final_content = clean_thinking_content("".join(raw_parts))
+        # Upstream's guard (merged 2026-10-04): an empty final answer is an error,
+        # not a blank reply. Checked on the CLEANED text so a reasoning-only reply
+        # that cleaning empties is caught too, not just a literally blank one.
+        if not final_content.strip():
+            raise IncompleteGenerationError(
+                "The final answer model returned an empty response. Try again, or "
+                "pick a different final answer model in the Ask page's advanced "
+                "model options."
+            )
+        return {"final_answer": final_content}
     except OpenNotebookError:
         raise
     except Exception as e:
